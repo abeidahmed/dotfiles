@@ -19,7 +19,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 # claude holds only ~/.claude/skills: Claude Code rewrites settings.json and
 # projects/ in place, so they stay out for the same reason.
 PACKAGES=(
-  alacritty asdf bin claude gitconfig idea irb lib nvim ohmyzsh
+  alacritty asdf bin claude gitconfig herdr idea irb lib nvim ohmyzsh
   ruby stripe themes tmux vim zsh
 )
 
@@ -27,6 +27,14 @@ if [[ $# -gt 0 ]]; then
   packages=("$@")
 else
   packages=("${PACKAGES[@]}")
+fi
+
+# herdr holds only keys.json and our mods: the Herdr app rewrites the rest of
+# ~/.config/herdr-app (state, AGENTS.md, type files) on every start. Make the
+# real folders first so stow links into them instead of folding the whole
+# folder back into this repo.
+if [[ " ${packages[*]} " == *" herdr "* ]]; then
+  mkdir -p "$HOME/.config/herdr-app/mods"
 fi
 
 # GNU Stow 2.3.1 prints "BUG in find_stowed_path?" for every symlink in $HOME

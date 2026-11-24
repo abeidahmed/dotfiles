@@ -5,3 +5,7 @@ stripe/.config/stripe/config.toml
 # ~/.config/themes is a stow fold symlink pointing straight back here.
 themes/.config/themes/current/
 themes/.config/themes/current.name
+
+# Editor type files the Herdr app writes into each mod folder it loads.
+herdr/.config/herdr-app/mods/*/jsconfig.json
+herdr/.config/herdr-app/mods/*/*.d.ts
