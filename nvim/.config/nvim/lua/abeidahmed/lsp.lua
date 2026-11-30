@@ -71,10 +71,55 @@ return {
 			},
 		})
 
+		-- TypeScript 7+ is the native (Go) compiler and ships no tsserver.js, so vtsls can't
+		-- load the workspace version and silently falls back to its bundled TS 5.x, which
+		-- lacks newer libs (e.g. "esnext.temporal": "Cannot find name 'Temporal'"). In those
+		-- workspaces we run the workspace's own `tsc --lsp` (lspconfig's tsgo config) instead.
+		local ts_root_markers = { { "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock" } }
+
+		-- Returns the workspace tsc binary when the workspace TypeScript is 7+, else nil.
+		local function native_tsc(root)
+			local ok, pkg = pcall(function()
+				return vim.json.decode(
+					table.concat(vim.fn.readfile(root .. "/node_modules/typescript/package.json"), "\n")
+				)
+			end)
+			local major = ok
+				and type(pkg) == "table"
+				and type(pkg.version) == "string"
+				and tonumber(pkg.version:match("^(%d+)"))
+			if major and major >= 7 then
+				return root .. "/node_modules/.bin/tsc"
+			end
+		end
+
+		vim.lsp.config("tsgo", {
+			cmd = function(dispatchers, config)
+				return vim.lsp.rpc.start(
+					{ native_tsc(config.root_dir), "--lsp", "--stdio" },
+					dispatchers,
+					{ cwd = config.root_dir }
+				)
+			end,
+			root_dir = function(bufnr, on_dir)
+				local root = vim.fs.root(bufnr, ts_root_markers)
+				if root and native_tsc(root) then
+					on_dir(root)
+				end
+			end,
+		})
+
 		-- Use vtsls instead of ts_ls for better Vue 3 support. The default filetypes omit
 		-- vue, and the Vue global plugin must be wired into tsserver.
 		vim.lsp.config("vtsls", {
 			filetypes = { "typescript", "javascript", "javascriptreact", "typescriptreact", "vue" },
+			-- Step aside for tsgo in TS 7+ workspaces (vue still needs vtsls + the Vue plugin).
+			root_dir = function(bufnr, on_dir)
+				local root = vim.fs.root(bufnr, ts_root_markers)
+				if root and (vim.bo[bufnr].filetype == "vue" or not native_tsc(root)) then
+					on_dir(root)
+				end
+			end,
 			settings = {
 				vtsls = {
 					tsserver = {
@@ -117,7 +162,8 @@ return {
 		})
 
 		-- vue_ls, eslint, cssls and gopls run with nvim-lspconfig's defaults.
-		local servers = { "lua_ls", "vtsls", "vue_ls", "eslint", "cssls", "gopls", "ruby_lsp", "rust_analyzer" }
+		-- tsgo is not mason-installed: it runs the workspace's own TypeScript 7 binary.
+		local servers = { "lua_ls", "vtsls", "tsgo", "vue_ls", "eslint", "cssls", "gopls", "ruby_lsp", "rust_analyzer" }
 
 		-- mason installs the server binaries (vim.lsp.enable only launches what's on PATH).
 		-- ruby_lsp is excluded here because it resolves from rbenv, not mason.
