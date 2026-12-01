@@ -35,6 +35,7 @@ return {
         return a:cmd
       endfunction
 
+      let test#custom_runners = {'JavaScript': ['VitePlus']}
       let test#strategy = "dispatch"
       let test#project_root = function('VimTestProjectRoot')
       let test#custom_transformations = {'rails_plugin': function('VimTestRailsPluginTransform')}
