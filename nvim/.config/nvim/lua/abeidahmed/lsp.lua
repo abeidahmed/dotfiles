@@ -152,6 +152,36 @@ return {
 			},
 		})
 
+		-- oxlint runs from the project (see abeidahmed/oxc.lua), so it only attaches where
+		-- the project installs it, directly or through vite-plus.
+		local oxc = require("abeidahmed.oxc")
+		vim.lsp.config("oxlint", {
+			cmd = function(dispatchers, config)
+				local oxlint = oxc.tool(config.root_dir, "oxlint")
+				return vim.lsp.rpc.start(
+					{ oxlint.cmd, "--lsp" },
+					dispatchers,
+					{ cwd = config.root_dir, env = oxlint.env }
+				)
+			end,
+			filetypes = {
+				"javascript",
+				"javascriptreact",
+				"javascript.jsx",
+				"typescript",
+				"typescriptreact",
+				"typescript.tsx",
+				"vue",
+				"svelte",
+			},
+			root_dir = function(bufnr, on_dir)
+				local root = oxc.root(bufnr)
+				if root and oxc.tool(root, "oxlint") then
+					on_dir(root)
+				end
+			end,
+		})
+
 		-- Run clippy instead of `cargo check` on save for richer lints.
 		vim.lsp.config("rust_analyzer", {
 			settings = {
@@ -162,8 +192,9 @@ return {
 		})
 
 		-- vue_ls, eslint, cssls and gopls run with nvim-lspconfig's defaults.
-		-- tsgo is not mason-installed: it runs the workspace's own TypeScript 7 binary.
-		local servers = { "lua_ls", "vtsls", "tsgo", "vue_ls", "eslint", "cssls", "gopls", "ruby_lsp", "rust_analyzer" }
+		-- tsgo and oxlint are not mason-installed: they run the workspace's own binaries.
+		local servers =
+			{ "lua_ls", "vtsls", "tsgo", "oxlint", "vue_ls", "eslint", "cssls", "gopls", "ruby_lsp", "rust_analyzer" }
 
 		-- mason installs the server binaries (vim.lsp.enable only launches what's on PATH).
 		-- ruby_lsp is excluded here because it resolves from rbenv, not mason.
