@@ -33,8 +33,17 @@ function! s:nearest_test(position) abort
   return test#base#escape_regex(join(name['namespace'] + name['test'], ' > '))
 endfunction
 
+" `vp` forces ANSI color even when stdout is piped, so strategies that capture
+" output into the quickfix list (dispatch, make, asyncrun) get raw escape codes.
+" vim-test only disables color for the basic strategy in a GUI.
 function! test#javascript#viteplus#build_args(args, color) abort
-  return test#javascript#vitest#build_args(a:args, a:color)
+  return test#javascript#vitest#build_args(a:args, a:color && !s:captures_output())
+endfunction
+
+function! s:captures_output() abort
+  let strategy = get(g:, 'test#strategy', '')
+  return type(strategy) == v:t_string
+    \ && strategy =~# '\v^(dispatch|dispatch_background|make|make_bang|asyncrun|asyncrun_background)$'
 endfunction
 
 function! test#javascript#viteplus#executable() abort
