@@ -34,6 +34,10 @@ return {
 	opts = {
 		notify_on_error = false,
 		format_on_save = function(bufnr)
+			-- Apply oxlint's safe fixes here rather than in a BufWritePre autocmd of our own:
+			-- conform runs this before formatting, so oxfmt always formats the fixed code.
+			require("abeidahmed.oxc").fix_all(bufnr)
+
 			-- Disable "format_on_save lsp_fallback" for languages that don't have a well standardized coding style.
 			local disable_filetypes = { c = true, cpp = true }
 			if disable_filetypes[vim.bo[bufnr].filetype] then

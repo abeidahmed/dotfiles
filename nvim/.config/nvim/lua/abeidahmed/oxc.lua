@@ -72,4 +72,29 @@ function M.tool(root, name)
 	return { cmd = cmd, env = env }
 end
 
+--- Applies oxlint's safe fixes to the buffer, waiting for the server. Does nothing
+--- where oxlint isn't attached.
+---@param bufnr integer
+function M.fix_all(bufnr)
+	local client = vim.lsp.get_clients({ bufnr = bufnr, name = "oxlint" })[1]
+	if not client then
+		return
+	end
+	-- oxlint answers `only = { "source.fixAll" }` with its "source.fixAll.oxc" action, but
+	-- returns nothing when asked for "source.fixAll.oxc" itself.
+	local response = client:request_sync("textDocument/codeAction", {
+		textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+		range = {
+			start = { line = 0, character = 0 },
+			["end"] = { line = vim.api.nvim_buf_line_count(bufnr), character = 0 },
+		},
+		context = { only = { "source.fixAll" }, diagnostics = {} },
+	}, 1000, bufnr)
+	for _, action in ipairs(response and response.result or {}) do
+		if action.kind == "source.fixAll.oxc" and action.edit then
+			vim.lsp.util.apply_workspace_edit(action.edit, client.offset_encoding)
+		end
+	end
+end
+
 return M
