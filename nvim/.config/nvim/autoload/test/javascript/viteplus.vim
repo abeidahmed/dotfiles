@@ -36,6 +36,9 @@ endfunction
 " `vp` forces ANSI color even when stdout is piped, so strategies that capture
 " output into the quickfix list (dispatch, make, asyncrun) get raw escape codes.
 " vim-test only disables color for the basic strategy in a GUI.
+" `--no-color` only reaches the main process: assertion diffs are rendered in
+" test workers, which still color them when run in a tmux pane. NO_COLOR is
+" inherited by the workers, so the executable sets it too.
 function! test#javascript#viteplus#build_args(args, color) abort
   return test#javascript#vitest#build_args(a:args, a:color && !s:captures_output())
 endfunction
@@ -47,8 +50,9 @@ function! s:captures_output() abort
 endfunction
 
 function! test#javascript#viteplus#executable() abort
+  let env = s:captures_output() ? 'NO_COLOR=1 ' : ''
   if filereadable('node_modules/.bin/vp')
-    return 'node_modules/.bin/vp test'
+    return env.'node_modules/.bin/vp test'
   endif
-  return 'vp test'
+  return env.'vp test'
 endfunction
