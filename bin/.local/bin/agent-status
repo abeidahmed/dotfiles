@@ -49,16 +49,21 @@ on_screen() {
 
 # One line of text describing the event, for the picker. Empty keeps the old one:
 # prompts that start with "<" are messages the agent's own machinery sends it.
+# Of longer texts only the first line is used, without its Markdown.
 note_for() {
   jq -r --arg event "$1" '
+    def headline:
+      gsub("\\[Image #[0-9]+\\]"; "") | gsub("\\*\\*|`"; "")
+      | split("\n") | map(select(test("[^\\s]"))) | .[0] // ""
+      | sub("^\\s*(#+|[-*>]+)\\s+"; "");
     if $event == "PermissionRequest" then
       .tool_name + ": " + (.tool_input
         | (.command? // .file_path? // .questions?[0].question? // .url? // "") | tostring)
     elif $event == "StopFailure" then "Stopped: " + (.error // "unknown error" | tostring)
-    elif $event == "UserPromptSubmit" then .prompt // "" | if startswith("<") then "" else . end
-    else .last_assistant_message // .message // "" | tostring
+    elif $event == "UserPromptSubmit" then .prompt // "" | if startswith("<") then "" else headline end
+    else .last_assistant_message // .message // "" | tostring | headline
     end
-    | gsub("[[:space:][:cntrl:]]+"; " ") | .[0:160]'
+    | gsub("[[:space:][:cntrl:]]+"; " ") | sub("^ "; "") | .[0:160]'
 }
 
 # Runs inside the agent on every event, so it must stay quick, and must print
@@ -182,45 +187,100 @@ next() {
   fi
 }
 
-# NUL-separated entries for fzf, most urgent first: pane id, then what to show.
-# Only the block that asks for attention has a color. Everything else keeps the
-# terminal's own text color, the one that is readable in every theme.
-list() {
-  local pane state agent session note rank label
-  while IFS=$'\t' read -r pane state agent session note; do
-    case "$state" in
-      wait) rank=0 label=$'\e[1;38;2;0;0;0;43m ! needs you \e[0m' ;;
-      done) rank=1 label=$'\e[1m ✓ done      \e[0m' ;;
-      work) rank=2 label=' ● working   ' ;;
-      *)    rank=3 label=' ○ idle      ' ;;
-    esac
-    printf '%s\t%s\t%s  \e[1m%s\e[0m  %s\n               %s\0' \
-      "$rank" "$pane" "$label" "$session" "$agent" "${note:-Ready for a prompt}"
-  done < <(tmux list-panes -a -f '#{E:@agent_live_state}' -F \
-    '#{pane_id}	#{@agent_state}	#{@agent_name}	#{session_name}	#{@agent_note}') \
-    | sort -z -s -n -k1,1 | cut -z -f2-
+# Set REPLY to the text at exactly this width.
+fit() {
+  local text="$1" width="$2"
+  if ((${#text} > width)); then text="${text:0:width-1}…"; fi
+  printf -v REPLY '%*s' $((width - ${#text})) ''
+  REPLY="$text$REPLY"
 }
 
-# The screen without the blank lines below its content, redrawn every second.
+# Set REPLY to the time since then: 40s, 12m, 3h, 2d.
+elapsed() {
+  local seconds=$((($(now) - $1) / 1000000))
+  if ((seconds < 60)); then REPLY="${seconds}s"
+  elif ((seconds < 3600)); then REPLY="$((seconds / 60))m"
+  elif ((seconds < 86400)); then REPLY="$((seconds / 3600))h"
+  else REPLY="$((seconds / 86400))d"
+  fi
+}
+
+# NUL-separated entries for fzf, this many columns wide: pane id, then two lines.
+#
+#    ! shop:1   aa/refund-117             claude  needs you    2m
+#      Bash: bin/rails db:migrate
+#
+# Longest wait first, then the rest by urgency, latest first. Only the block that
+# asks for attention has a color. Everything else keeps the terminal's own text
+# color, the one that is readable in every theme, and position tells it apart:
+# bold may look like normal text, depending on the font.
+list() {
+  local width="$1" name_width=0 branch_width line pane state since agent name path note
+  local lines=() rank order icon word branch age
+  while IFS= read -r line; do
+    lines+=("$line")
+    IFS=$'\t' read -r pane state since agent name path note <<< "$line"
+    if ((${#name} > name_width)); then name_width=${#name}; fi
+  done < <(tmux list-panes -a -f '#{E:@agent_live_state}' -F \
+    '#{pane_id}	#{@agent_state}	#{@agent_since}	#{@agent_name}	#{session_name}:#{window_index}	#{pane_current_path}	#{@agent_note}')
+  if ((name_width > 28)); then name_width=28; fi
+  # What the icon (4), agent (8), state (11) and time (4) leave over.
+  branch_width=$((width - 4 - name_width - 2 - 8 - 11 - 4))
+
+  for line in "${lines[@]}"; do
+    IFS=$'\t' read -r pane state since agent name path note <<< "$line"
+    order=$((9999999999999999 - since))
+    case "$state" in
+      wait) rank=0 icon=$'\e[1;38;2;0;0;0;43m ! \e[0m' word="needs you" order="$since" ;;
+      done) rank=1 icon=' ✓ ' word="done" ;;
+      work) rank=2 icon=' ● ' word="working" ;;
+      *)    rank=3 icon=' ○ ' word="idle" ;;
+    esac
+    fit "$name" "$name_width"; name="$REPLY"
+    branch=""
+    if ((branch_width >= 8)); then
+      branch="$(git -C "$path" branch --show-current 2>/dev/null)" || true
+      fit "${branch:-$(basename "$path")}" $((branch_width - 2)); branch="$REPLY  "
+    fi
+    fit "$agent" 8; agent="$REPLY"
+    fit "$word" 11; word="$REPLY"
+    elapsed "$since"; printf -v age '%4s' "$REPLY"
+    note="${note:-Ready for a prompt}"
+    if ((${#note} > width - 4)); then note="${note:0:width-5}…"; fi
+    printf '%s\t%s\t%s\t%s %s  %s%s%s%s\n    %s\0' \
+      "$rank" "$order" "$pane" "$icon" "$name" "$branch" "$agent" "$word" "$age" "$note"
+  done | sort -z -s -t $'\t' -k1,1n -k2,2n | cut -z -f3-
+}
+
+# The screen, redrawn every second. Without the blank lines below its content and
+# with other runs of them cut to one, since a new agent's screen is mostly blank.
 preview() {
   local screen
-  while screen="$(tmux capture-pane -ep -t "$1")"; do
+  while screen="$(tmux capture-pane -ep -t "$1" | cat -s)"; do
     printf '\e[2J%s\n' "$screen"
     sleep 1
   done
 }
 
 pick() {
-  local client out key pane
+  local client out key pane columns preview_width hint=()
   # A popup has no pane, so tmux would switch whichever client was used last by
   # the time it is asked. Right now that is the one that opened the popup.
   client="$(tmux display-message -p '#{client_name}')"
   prune
+  read -r _ columns < <(stty size < /dev/tty)
+  preview_width=$((columns * 45 / 100))
+  if [[ -z "$(tmux list-panes -a -f '#{E:@agent_live_state}' -F x)" ]]; then
+    hint=(--header=$'No agents are running.\nStart claude or codex in any pane.')
+  fi
   # With --expect, fzf prints the key that ended it (empty for enter) on the
   # first line, and prints nothing at all on esc.
-  out="$(list | fzf --read0 --ansi --layout=reverse --info=hidden \
+  # fzf itself takes eight columns: four around the preview, and four for its
+  # pointer, scrollbar and margins.
+  out="$(list $((columns - preview_width - 8)) | fzf --read0 --ansi --layout=reverse \
+    --info=hidden --gap --gap-line=' ' "${hint[@]}" \
     --delimiter='\t' --with-nth=2.. \
-    --preview="$SELF preview {1}" --preview-window='right,45%,follow' \
+    --preview="$SELF preview {1}" --preview-window="right,$preview_width,follow,noinfo" \
     --footer='enter go to agent   C-w new worktree   esc close' \
     --expect=ctrl-w)" || true
   key="${out%%$'\n'*}"
