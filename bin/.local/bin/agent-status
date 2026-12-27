@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-status — show in tmux which coding agents need you.
+#
+# Usage:
+#   agent-status install                add the hooks to Claude Code and Codex
+#   agent-status hook <agent> <event>   record a hook event (its JSON on stdin)
+#   agent-status recheck <pane>         end a wait whose prompt was answered
+#   agent-status prune                  forget agents that are no longer running
+#   agent-status next <client> <pane>   go to the next waiting agent
+#   agent-status pick                   choose an agent in fzf and go to it
+#   agent-status preview <pane>         follow a pane's screen, for pick's fzf
+#
+# Each agent's state lives in options on its tmux pane, so there is no daemon
+# and no state file, and it goes away with the pane:
+#
+#   @agent_state  wait | done | work | idle
+#   @agent_name   claude | codex
+#   @agent_note   what it is doing or asking
+#   @agent_since  when a hook last set the state (microseconds since the epoch)
+#   @agent_cmd    the pane's foreground program at the last recorded event
+#   @agent_pid    the agent's process
+#
+# .tmux.conf draws the status row from these. Its @agent_live_state ignores a
+# pane whose foreground program is no longer @agent_cmd, so an agent that
+# crashed without a SessionEnd event leaves the row at once.
+
+SELF="~/.local/bin/agent-status"
+
+die() { echo "agent-status: $*" >&2; exit 1; }
+
+now() { echo "${EPOCHREALTIME//[.,]/}"; }
+
+# True while a permission or question prompt is open: both agents end theirs
+# with "esc to cancel" on the last lines of the screen.
+prompt_open() {
+  local screen
+  screen="$(tmux capture-pane -p -t "$1" | grep -v '^[[:space:]]*$' | tail -n 3)" || return 1
+  grep -qi 'esc to cancel' <<< "$screen"
+}
+
+# True when a focused terminal is showing this pane.
+on_screen() {
+  local panes
+  panes="$(tmux list-clients -f '#{m:*focused*,#{client_flags}}' -F '#{pane_id}')"
+  grep -qxF -- "$1" <<< "$panes"
+}
+
+# One line of text describing the event, for the picker. Empty keeps the old one:
+# prompts that start with "<" are messages the agent's own machinery sends it.
+note_for() {
+  jq -r --arg event "$1" '
+    if $event == "PermissionRequest" then
+      .tool_name + ": " + (.tool_input
+        | (.command? // .file_path? // .questions?[0].question? // .url? // "") | tostring)
+    elif $event == "StopFailure" then "Stopped: " + (.error // "unknown error" | tostring)
+    elif $event == "UserPromptSubmit" then .prompt // "" | if startswith("<") then "" else . end
+    else .last_assistant_message // .message // "" | tostring
+    end
+    | gsub("[[:space:][:cntrl:]]+"; " ") | .[0:160]'
+}
+
+# Runs inside the agent on every event, so it must stay quick, and must print
+# nothing: agents read what some hooks print as extra context.
+hook() {
+  local agent="$1" event="$2" input was since state note
+  input="$(cat)"
+  [[ -n "${TMUX_PANE:-}" ]] || return 0
+  read -r was since <<< "$(tmux display-message -p -t "$TMUX_PANE" '#{@agent_state} #{@agent_since}')"
+
+  case "$event" in
+    SessionStart)      state=idle ;;
+    UserPromptSubmit)  state=work ;;
+    PermissionRequest) state=wait ;;
+    Notification)
+      # Repeats a PermissionRequest some seconds later, with less detail.
+      [[ "$was" != wait ]] || return 0
+      state=wait
+      ;;
+    Stop)
+      state=done
+      # With agents still running in the background, it carries on by itself.
+      if jq -e 'any(.background_tasks[]?; .status == "running" and (.type == "subagent" or .type == "workflow"))' \
+        <<< "$input" >/dev/null 2>&1; then state=work; fi
+      ;;
+    StopFailure) state=done ;;
+    Interrupt)   state=idle ;;
+    SessionEnd)  state="" ;;
+    PostToolUse|PostToolUseFailure)
+      case "$was" in
+        work) return 0 ;;
+        wait)
+          # Tools can run side by side, so one finishing does not mean the
+          # prompt another one opened has been answered.
+          prompt_open "$TMUX_PANE" || end_wait "$TMUX_PANE" "$since"
+          return 0
+          ;;
+      esac
+      # A tool finishing after Stop means that a Stop hook made the turn go on,
+      # unless it is a subagent's.
+      jq -e 'has("agent_id") | not' <<< "$input" >/dev/null 2>&1 || return 0
+      state=work
+      ;;
+    *) die "unknown event: $event" ;;
+  esac
+
+  # An agent started by another agent's shell inherits TMUX_PANE but has no
+  # terminal of its own; it must not speak for the pane. Hook commands start
+  # with exec, so the parent process is the agent itself.
+  [[ "$(ps -o tty= -p "$PPID")" != "?"* ]] || return 0
+
+  if [[ -z "$state" ]]; then
+    forget "$TMUX_PANE"
+    return 0
+  fi
+  if [[ "$state" == "done" ]] && on_screen "$TMUX_PANE"; then state=idle; fi
+
+  # The state matters more than its note, so carry on without one.
+  note="$(note_for "$event" <<< "$input" 2>/dev/null)" || note=""
+  # tmux takes a trailing ";" as the end of the command.
+  if [[ "$note" == *";" ]]; then note="${note%;}\\;"; fi
+  local set_note=()
+  if [[ -n "$note" ]]; then
+    set_note=(set-option -p -t "$TMUX_PANE" @agent_note "$note" \;)
+  elif [[ "$event" == SessionStart ]]; then
+    set_note=(set-option -pu -t "$TMUX_PANE" @agent_note \;)
+  fi
+  tmux "${set_note[@]}" \
+    set-option -p -t "$TMUX_PANE" @agent_name "$agent" \; \
+    set-option -p -t "$TMUX_PANE" @agent_pid "$PPID" \; \
+    set-option -pF -t "$TMUX_PANE" @agent_cmd '#{pane_current_command}' \; \
+    set-option -p -t "$TMUX_PANE" @agent_since "$(now)" \; \
+    set-option -p -t "$TMUX_PANE" @agent_state "$state"
+}
+
+# Back to work, unless another event came in since the wait was looked at.
+end_wait() {
+  local pane="$1" since="$2"
+  tmux if-shell -F -t "$pane" "#{==:#{@agent_state} #{@agent_since},wait $since}" \
+    "set-option -p -t $pane @agent_state work ; set-option -p -t $pane @agent_since $(now)"
+}
+
+# Agents report nothing when a prompt is approved, only when the approved tool
+# finishes. Answering means visiting the pane, so .tmux.conf calls this as you
+# leave a waiting one.
+recheck() {
+  local pane="$1" was since
+  read -r was since <<< "$(tmux display-message -p -t "$pane" '#{@agent_state} #{@agent_since}')"
+  [[ "$was" == wait ]] || return 0
+  prompt_open "$pane" || end_wait "$pane" "$since"
+}
+
+forget() {
+  local option
+  for option in state name note since cmd pid; do
+    tmux set-option -pu -t "$1" "@agent_$option"
+  done
+}
+
+prune() {
+  local pane pid
+  while read -r pane pid; do
+    kill -0 "$pid" 2>/dev/null || forget "$pane"
+  done < <(tmux list-panes -a -f '#{@agent_state}' -F '#{pane_id} #{@agent_pid}')
+}
+
+# Longest wait first; pressed again on a waiting agent, the one after it.
+next() {
+  local client="$1" current="$2" pane
+  prune
+  pane="$(tmux list-panes -a -f '#{==:#{E:@agent_live_state},wait}' -F '#{@agent_since} #{pane_id}' \
+    | sort -n | awk -v current="$current" '
+        NR == 1 { target = $2 }
+        previous == current { target = $2 }
+        { previous = $2 }
+        END { if (target != current) print target }')"
+  if [[ -n "$pane" ]]; then
+    tmux switch-client -c "$client" -t "$pane"
+  else
+    tmux display-message -c "$client" "No other agent is waiting"
+  fi
+}
+
+# NUL-separated entries for fzf, most urgent first: pane id, then what to show.
+# Only the block that asks for attention has a color. Everything else keeps the
+# terminal's own text color, the one that is readable in every theme.
+list() {
+  local pane state agent session note rank label
+  while IFS=$'\t' read -r pane state agent session note; do
+    case "$state" in
+      wait) rank=0 label=$'\e[1;38;2;0;0;0;43m ! needs you \e[0m' ;;
+      done) rank=1 label=$'\e[1m ✓ done      \e[0m' ;;
+      work) rank=2 label=' ● working   ' ;;
+      *)    rank=3 label=' ○ idle      ' ;;
+    esac
+    printf '%s\t%s\t%s  \e[1m%s\e[0m  %s\n               %s\0' \
+      "$rank" "$pane" "$label" "$session" "$agent" "${note:-Ready for a prompt}"
+  done < <(tmux list-panes -a -f '#{E:@agent_live_state}' -F \
+    '#{pane_id}	#{@agent_state}	#{@agent_name}	#{session_name}	#{@agent_note}') \
+    | sort -z -s -n -k1,1 | cut -z -f2-
+}
+
+# The screen without the blank lines below its content, redrawn every second.
+preview() {
+  local screen
+  while screen="$(tmux capture-pane -ep -t "$1")"; do
+    printf '\e[2J%s\n' "$screen"
+    sleep 1
+  done
+}
+
+pick() {
+  local client out key pane
+  # A popup has no pane, so tmux would switch whichever client was used last by
+  # the time it is asked. Right now that is the one that opened the popup.
+  client="$(tmux display-message -p '#{client_name}')"
+  prune
+  # With --expect, fzf prints the key that ended it (empty for enter) on the
+  # first line, and prints nothing at all on esc.
+  out="$(list | fzf --read0 --ansi --layout=reverse --info=hidden \
+    --delimiter='\t' --with-nth=2.. \
+    --preview="$SELF preview {1}" --preview-window='right,45%,follow' \
+    --footer='enter go to agent   C-w new worktree   esc close' \
+    --expect=ctrl-w)" || true
+  key="${out%%$'\n'*}"
+  if [[ "$key" == ctrl-w ]]; then
+    exec ~/.local/bin/work-worktree --pick
+  fi
+  pane="${out#*$'\n'}"
+  pane="${pane%%$'\t'*}"
+  [[ -z "$pane" ]] || tmux switch-client -c "$client" -t "$pane"
+}
+
+# Merge the hooks into an agent's settings, replacing any added earlier.
+install_into() {
+  local file="$1" agent="$2" merged
+  shift 2
+  mkdir -p "$(dirname "$file")"
+  [[ -s "$file" ]] || echo '{}' > "$file"
+  merged="$(jq --arg run "exec $SELF hook $agent" '
+    reduce $ARGS.positional[] as $spec (.;
+      ($spec | split("=")) as [$event, $matcher]
+      | .hooks[$event] = (
+          [.hooks[$event][]?
+            | .hooks |= map(select(.command? // "" | contains("agent-status hook") | not))
+            | select(.hooks != [])]
+          + [(if $matcher then {$matcher} else {} end)
+             + {hooks: [{type: "command", command: "\($run) \($event)"}]}]))
+  ' "$file" --args "$@")"
+  printf '%s\n' "$merged" > "$file"
+  echo "hooks added to $file"
+}
+
+install() {
+  # Compaction also starts a "session", in the middle of a turn.
+  local started="SessionStart=startup|resume|clear|fork"
+  local shared=("$started" UserPromptSubmit PermissionRequest PostToolUse Stop Interrupt SessionEnd)
+  install_into "$HOME/.claude/settings.json" claude "${shared[@]}" PostToolUseFailure StopFailure \
+    "Notification=permission_prompt|elicitation_dialog|elicitation_url_dialog"
+  install_into "${CODEX_HOME:-$HOME/.codex}/hooks.json" codex "${shared[@]}"
+  echo "Codex skips new hooks until you trust them: run /hooks in Codex once."
+}
+
+command="${1:-}"
+[[ $# -eq 0 ]] || shift
+case "$command" in
+  hook)    [[ $# -eq 2 ]] || die "usage: agent-status hook <agent> <event>"; hook "$@" ;;
+  recheck) [[ $# -eq 1 ]] || die "usage: agent-status recheck <pane>"; recheck "$@" ;;
+  prune)   prune ;;
+  preview) [[ $# -eq 1 ]] || die "usage: agent-status preview <pane>"; preview "$@" ;;
+  next)    [[ $# -eq 2 ]] || die "usage: agent-status next <client> <pane>"; next "$@" ;;
+  pick)    pick ;;
+  install) install ;;
+  *)       die "usage: agent-status install | hook | recheck | prune | next | pick | preview" ;;
+esac
