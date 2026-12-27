@@ -80,6 +80,9 @@ ZSH_THEME="hawaabi"
 # ASDF block further down is uncommented.
 plugins=(git zsh-autosuggestions asdf)
 
+# The asdf plugin does nothing unless asdf is already on PATH, and it lives here.
+export PATH="$HOME/.local/bin:$PATH"
+
 source $ZSH/oh-my-zsh.sh
 
 # User configuration
