@@ -6,7 +6,11 @@ set -euo pipefail
 # Usage:
 #   work-worktree                       adopt the current branch into a worktree
 #   work-worktree <branch> [suffix]     create + init a worktree
+#   work-worktree --pick                choose or type a branch in fzf, then go to
+#                                       its worktree, creating it if needed
 #   work-worktree --remove [--force]    tear down the current worktree
+#   work-worktree --choices <typed>     internal: the list --pick shows in fzf
+#   work-worktree --describe <branch>   internal: what --pick would do with it
 #
 # With no <branch> (adopt mode) the current branch is moved into its own
 # worktree: the main worktree is switched back to the default branch (origin's
@@ -16,10 +20,11 @@ set -euo pipefail
 # run from the main worktree on a clean tree (--force overrides the clean check).
 #
 # Creates a sibling worktree dir named "<repo>-<suffix>" next to the main repo,
-# then: symlinks config/master.key from the main repo, bundle install,
-# yarn install, and bundle exec rails db:test:prepare.
+# then, if the main repo has a config/master.key: symlinks it, gives the worktree
+# its own test database, and creates it. Other repos get just the worktree.
+# Either way it ends in a tmux session rooted at the worktree.
 #
-# --remove (run from inside a worktree) reverses that: drops the test DB
+# --remove (run from inside a worktree) reverses that: drops the test DB, if any
 # (RAILS_ENV=test rails db:drop), removes the worktree via git, and kills its
 # tmux session (matched by name or by start dir, so renamed sessions count),
 # moving any client attached to that session to the first remaining one
@@ -28,8 +33,8 @@ set -euo pipefail
 #
 # If <suffix> is omitted it is derived from the trailing digits of the branch
 # name (e.g. aa/fix-scenario-042 -> 042), falling back to a sanitized branch
-# basename. If the branch already exists it is checked out; otherwise it is
-# created with -b.
+# basename. If the branch already exists, here or on a remote, it is checked out;
+# otherwise it is created with -b.
 #
 # Run from anywhere inside the repo (main worktree or an existing worktree).
 
@@ -51,22 +56,121 @@ kill_spring_for() {
   done
 }
 
+# The tmux sessions of a worktree, best match first. A session renamed after
+# creation, or started by hand in the worktree, keeps its start dir but not the
+# dir's basename, so either one counts.
+sessions_for() {
+  tmux list-sessions -F '#{session_name}	#{session_path}' 2>/dev/null \
+    | awk -F '\t' -v n="$(session_name_for "$1")" -v p="$1" '
+        $1 == n && $2 == p { print "1\t" $1; next }
+        $2 == p            { print "2\t" $1; next }
+        $1 == n            { print "3\t" $1 }' \
+    | sort -s -n -k1,1 | cut -f2-
+}
+
+# Go to the tmux session of a worktree, starting one if there is none.
+open_session() {
+  local dir="$1" session=""
+  if ! command -v tmux >/dev/null 2>&1; then
+    echo "work-worktree: tmux not found; skipping session start" >&2
+    return 0
+  fi
+  read -r session < <(sessions_for "$dir") || true
+  if [[ -z "$session" ]]; then
+    session="$(session_name_for "$dir")"
+    echo "==> Starting tmux session $session"
+    tmux new-session -d -s "$session" -c "$dir"
+  fi
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client ${client:+-c "$client"} -t "=$session"
+  else
+    tmux attach -t "=$session"
+  fi
+}
+
+# tmux turns "." and ":" in session names into "_".
+session_name_for() {
+  local name
+  name="$(basename "$1")"
+  echo "${name//[.:]/_}"
+}
+
+# The dir suffix for a branch: its trailing digits, else its sanitized basename.
+suffix_for() {
+  local branch="$1" name
+  if [[ "$branch" =~ ([0-9]+)$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    # Substitute in bash, not via `basename | tr`: tr would also see basename's
+    # trailing newline and turn it into a trailing "-".
+    name="$(basename "$branch")"
+    echo "${name//[^A-Za-z0-9._-]/-}"
+  fi
+}
+
+worktree_dir_for() { echo "$parent_dir/$repo_name-$1"; }
+
+# The worktree a branch is checked out in, if any. for-each-ref also matches
+# branches below the name, such as fix/one for fix.
+worktree_of() {
+  git -C "$main_root" for-each-ref --format='%(refname)	%(worktreepath)' "refs/heads/$1" \
+    | awk -F '\t' -v ref="refs/heads/$1" '$1 == ref { print $2 }'
+}
+
+# --pick: the branches matching what was typed, one per line, as name, remark and
+# the typed text. The typed name itself comes first, so that enter takes it over
+# a longer match.
+branch_choices() {
+  local typed="$1"
+  {
+    git -C "$main_root" for-each-ref --sort=-committerdate \
+      --format='%(refname:lstrip=2)	%(if)%(worktreepath)%(then)already open%(end)' refs/heads
+    git -C "$main_root" for-each-ref --sort=-committerdate \
+      --format='%(refname:lstrip=3)	on remote' refs/remotes
+  } | awk -F '\t' -v typed="$typed" '
+    $1 == "HEAD" || seen[$1]++ { next }
+    $1 == typed { exact = $0; next }
+    index($1, typed) { rest = rest $0 "\t" typed "\n" }
+    END {
+      if (exact == "" && typed != "") exact = typed "\tnew branch"
+      if (exact != "") print exact "\t" typed
+      printf "%s", rest
+    }'
+}
+
+# --pick: what enter would do with a branch.
+describe_branch() {
+  local dir remark=""
+  git check-ref-format --branch "$1" >/dev/null 2>&1 || { echo "Not a valid branch name"; return 0; }
+  dir="$(worktree_of "$1")"
+  if [[ -z "$dir" ]]; then
+    dir="$(worktree_dir_for "$(suffix_for "$1")")"
+    if [[ -e "$dir" ]]; then remark="   (taken by another branch)"; fi
+  fi
+  printf 'Folder   %s%s\nSession  %s\n' "${dir/#"$HOME"/\~}" "$remark" "$(session_name_for "$dir")"
+}
+
+# Prints the chosen branch, or nothing when cancelled.
+pick_branch() {
+  local self out typed line
+  self="$(printf '%q' "$(readlink -f "$0")")"
+  out="$(branch_choices "" | fzf --disabled --print-query --layout=reverse --info=hidden \
+    --delimiter='\t' --with-nth=1,2 --prompt='Branch: ' \
+    --bind="change:reload($self --choices {q})" \
+    --preview="$self --describe {1}" --preview-window='down,2' \
+    --footer='enter go there, creating it if needed   esc cancel')" || return 0
+  typed="${out%%$'\n'*}"
+  line="${out#*$'\n'}"
+  # Enter can beat the reload and pick from the list for what was typed before.
+  if [[ "${line##*$'\t'}" == "$typed" ]]; then
+    echo "${line%%$'\t'*}"
+  else
+    echo "$typed"
+  fi
+}
+
 # Name the failing step on any abort instead of dying silently.
 trap 'echo "work-worktree: FAILED near line $LINENO (see output above)" >&2' ERR
-
-# Parse flags. --remove tears down the current worktree; --force allows removal
-# despite uncommitted changes. Positional args are only used by the create path.
-remove=0
-force=0
-positional=()
-for arg in "$@"; do
-  case "$arg" in
-    --remove) remove=1 ;;
-    --force)  force=1 ;;
-    *)        positional+=("$arg") ;;
-  esac
-done
-set -- "${positional[@]+"${positional[@]}"}"
 
 # Locate the main worktree root via the shared git dir.
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git repository"
@@ -75,19 +179,69 @@ main_root="$(dirname "$common_dir")"
 repo_name="$(basename "$main_root")"
 parent_dir="$(dirname "$main_root")"
 
+# Only repos with a Rails master key get the Rails steps.
+master_key_src="$main_root/config/master.key"
+rails=0
+if [[ -e "$master_key_src" ]]; then rails=1; fi
+
+# Called back by --pick's fzf. Handled before the flags, since what was typed can
+# look like one.
+case "${1:-}" in
+  --choices)  branch_choices "${2:-}"; exit 0 ;;
+  --describe) describe_branch "${2:-}"; exit 0 ;;
+esac
+
+# Parse flags. --remove tears down the current worktree; --force allows removal
+# despite uncommitted changes; --pick asks for the branch. Positional args are
+# only used by the create path.
+remove=0
+force=0
+pick=0
+positional=()
+for arg in "$@"; do
+  case "$arg" in
+    --remove) remove=1 ;;
+    --force)  force=1 ;;
+    --pick)   pick=1 ;;
+    *)        positional+=("$arg") ;;
+  esac
+done
+set -- "${positional[@]+"${positional[@]}"}"
+
+# The terminal to move to the worktree's session. Asked now, because by the end of
+# a slow setup another one may be tmux's idea of the current client.
+client=""
+if [[ -n "${TMUX:-}" ]]; then
+  client="$(tmux display-message -p '#{client_name}' 2>/dev/null)" || client=""
+fi
+
+if [[ "$pick" -eq 1 ]]; then
+  picked="$(pick_branch)"
+  [[ -n "$picked" ]] || exit 0
+  git check-ref-format --branch "$picked" >/dev/null 2>&1 || die "not a valid branch name: $picked"
+  existing="$(worktree_of "$picked")"
+  if [[ -n "$existing" ]]; then
+    [[ -d "$existing" ]] || die "$existing is gone; run 'git worktree prune' and try again"
+    open_session "$existing"
+    exit 0
+  fi
+  set -- "$picked"
+fi
+
 # --remove: drop the test DB, remove this worktree, kill its tmux session.
 if [[ "$remove" -eq 1 ]]; then
   worktree_dir="$(git rev-parse --show-toplevel)"
   [[ "$worktree_dir" != "$main_root" ]] || die "refusing to remove the main worktree"
-  session_name="$(basename "$worktree_dir")"
 
   if [[ "$force" -ne 1 && -n "$(git -C "$worktree_dir" status --porcelain)" ]]; then
     die "worktree has uncommitted changes; re-run with --force"
   fi
 
-  echo "==> Dropping test database (RAILS_ENV=test)"
-  ( cd "$worktree_dir" && RAILS_ENV=test bundle exec rails db:drop ) \
-    || echo "work-worktree: db:drop failed (already gone?), continuing" >&2
+  if [[ "$rails" -eq 1 ]]; then
+    echo "==> Dropping test database (RAILS_ENV=test)"
+    ( cd "$worktree_dir" && RAILS_ENV=test bundle exec rails db:drop ) \
+      || echo "work-worktree: db:drop failed (already gone?), continuing" >&2
+  fi
 
   # Kill spring before the dir disappears, or it lingers with a dead cwd and
   # breaks the next worktree created at this same path.
@@ -116,12 +270,7 @@ if [[ "$remove" -eq 1 ]]; then
   # tmux teardown LAST: kill-session terminates this script's own pane, so switch
   # clients away first and kill the session as the final action.
   if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
-    # Match on the session's start dir as well as its name: a session renamed
-    # after creation, or started by hand in the worktree, keeps its path but not
-    # the dir's basename. tmux turns "." and ":" in names into "_".
-    tmux_name="${session_name//[.:]/_}"
-    doomed="$(tmux list-sessions -F '#{session_name}	#{session_path}' \
-      | awk -F '\t' -v n="$tmux_name" -v p="$worktree_dir" '$1 == n || $2 == p { print $1 }')"
+    doomed="$(sessions_for "$worktree_dir")"
     is_doomed() { [[ -n "$doomed" ]] && grep -qxF -- "$1" <<< "$doomed"; }
 
     if [[ -n "$doomed" ]]; then
@@ -197,89 +346,70 @@ fi
 
 # Derive a directory suffix if none was given.
 if [[ -z "$suffix" ]]; then
-  if [[ "$branch" =~ ([0-9]+)$ ]]; then
-    suffix="${BASH_REMATCH[1]}"
-  else
-    # Substitute in bash, not via `basename | tr`: tr would also see basename's
-    # trailing newline and turn it into a trailing "-".
-    suffix="$(basename "$branch")"
-    suffix="${suffix//[^A-Za-z0-9._-]/-}"
-  fi
+  suffix="$(suffix_for "$branch")"
 fi
 
-worktree_dir="$parent_dir/$repo_name-$suffix"
+worktree_dir="$(worktree_dir_for "$suffix")"
 [[ ! -e "$worktree_dir" ]] || die "target already exists: $worktree_dir"
 
 # Reap any spring server left behind by a previous worktree at this same path
 # (removed by hand, or before this script learned to stop spring).
 kill_spring_for "$worktree_dir"
 
-master_key_src="$main_root/config/master.key"
-[[ -e "$master_key_src" ]] || die "master.key not found at $master_key_src"
-
 echo "==> Creating worktree $worktree_dir on branch $branch"
-if git -C "$main_root" show-ref --verify --quiet "refs/heads/$branch"; then
+if git -C "$main_root" show-ref --verify --quiet "refs/heads/$branch" \
+  || [[ -n "$(git -C "$main_root" for-each-ref "refs/remotes/*/$branch")" ]]; then
+  # For a branch that only a remote has, git creates it here, tracking that one.
   git -C "$main_root" worktree add "$worktree_dir" "$branch"
 else
   git -C "$main_root" worktree add "$worktree_dir" -b "$branch"
 fi
 
-echo "==> Symlinking config/master.key"
-# Absolute target on purpose: relative targets break because a worktree sits one
-# directory deeper than a naive "../<repo>/config/master.key" assumes.
-ln -sfn "$master_key_src" "$worktree_dir/config/master.key"
+if [[ "$rails" -eq 1 ]]; then
+  echo "==> Symlinking config/master.key"
+  # Absolute target on purpose: relative targets break because a worktree sits one
+  # directory deeper than a naive "../<repo>/config/master.key" assumes.
+  ln -sfn "$master_key_src" "$worktree_dir/config/master.key"
 
-# Give this worktree its own test database + advisory-lock namespace via
-# TEST_ENV_NUMBER (see config/initializers/sequenced.rb and the test: block in
-# config/database.yml -> ambiki_test<TEST_ENV_NUMBER>). Written to .env.test so
-# it applies only in the test environment, keeping development/production blank.
-# Derived from the dir suffix (stripped to alphanumerics for a valid db name) so
-# it is stable per worktree and unique across worktrees.
-test_env_number="$(printf '%s' "$suffix" | tr -cd 'A-Za-z0-9')"
-if [[ -n "$test_env_number" ]]; then
-  echo "==> Writing .env.test (TEST_ENV_NUMBER=$test_env_number)"
-  printf 'TEST_ENV_NUMBER=%s\n' "$test_env_number" > "$worktree_dir/.env.test"
-  export TEST_ENV_NUMBER="$test_env_number"
-fi
-
-cd "$worktree_dir"
-
-# Gems resolve from the shared Bundler path (same Gemfile.lock as the main
-# worktree), so `bundle exec` works without a per-worktree `bundle install`, and
-# node_modules is not needed to create the DB or run specs. Run bundle/yarn
-# manually if a worktree ever needs assets/JS.
-
-# Create + load the test DB explicitly (idempotent, independent of
-# maintain_test_schema config). RAILS_ENV=test makes dotenv load .env.test so
-# TEST_ENV_NUMBER resolves to the same suffix written above.
-echo "==> Creating test database (RAILS_ENV=test)"
-DISABLE_SPRING=1 RAILS_ENV=test bundle exec rails db:create db:schema:load
-
-# Verify the DB actually exists before declaring success.
-if [[ -n "$test_env_number" ]]; then
-  test_db="ambiki_test${test_env_number}"
-  if ! psql -lqt | cut -d'|' -f1 | grep -qw "$test_db"; then
-    die "test database $test_db was not created"
+  # Give this worktree its own test database + advisory-lock namespace via
+  # TEST_ENV_NUMBER (see config/initializers/sequenced.rb and the test: block in
+  # config/database.yml -> ambiki_test<TEST_ENV_NUMBER>). Written to .env.test so
+  # it applies only in the test environment, keeping development/production blank.
+  # Derived from the dir suffix (stripped to alphanumerics for a valid db name) so
+  # it is stable per worktree and unique across worktrees.
+  test_env_number="$(printf '%s' "$suffix" | tr -cd 'A-Za-z0-9')"
+  if [[ -n "$test_env_number" ]]; then
+    echo "==> Writing .env.test (TEST_ENV_NUMBER=$test_env_number)"
+    printf 'TEST_ENV_NUMBER=%s\n' "$test_env_number" > "$worktree_dir/.env.test"
+    export TEST_ENV_NUMBER="$test_env_number"
   fi
+
+  cd "$worktree_dir"
+
+  # Gems resolve from the shared Bundler path (same Gemfile.lock as the main
+  # worktree), so `bundle exec` works without a per-worktree `bundle install`, and
+  # node_modules is not needed to create the DB or run specs. Run bundle/yarn
+  # manually if a worktree ever needs assets/JS.
+
+  # Create + load the test DB explicitly (idempotent, independent of
+  # maintain_test_schema config). RAILS_ENV=test makes dotenv load .env.test so
+  # TEST_ENV_NUMBER resolves to the same suffix written above.
+  echo "==> Creating test database (RAILS_ENV=test)"
+  DISABLE_SPRING=1 RAILS_ENV=test bundle exec rails db:create db:schema:load \
+    || die "test database setup failed; the worktree is still there, run 'work-worktree --remove' in it to undo"
+
+  # Verify the DB actually exists before declaring success.
+  if [[ -n "$test_env_number" ]]; then
+    test_db="ambiki_test${test_env_number}"
+    if ! psql -lqt | cut -d'|' -f1 | grep -qw "$test_db"; then
+      die "test database $test_db was not created"
+    fi
+  fi
+else
+  echo "==> No config/master.key in $main_root; skipping the Rails setup"
 fi
 
 echo "==> Done. Worktree ready:"
 echo "    cd $worktree_dir"
 
-# Start (or switch to) a tmux session rooted at the new worktree.
-if command -v tmux >/dev/null 2>&1; then
-  # tmux turns "." and ":" in names into "_"; match that so has-session finds it.
-  session_name="$repo_name-$suffix"
-  session_name="${session_name//[.:]/_}"
-  if ! tmux has-session -t "=$session_name" 2>/dev/null; then
-    echo "==> Starting tmux session $session_name"
-    tmux new-session -d -s "$session_name" -c "$worktree_dir"
-  fi
-  if [[ -n "${TMUX:-}" ]]; then
-    tmux switch-client -t "$session_name"
-  else
-    tmux attach -t "$session_name"
-  fi
-else
-  echo "work-worktree: tmux not found; skipping session start" >&2
-fi
+open_session "$worktree_dir"
